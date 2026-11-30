@@ -5,6 +5,7 @@ PDF needs `reportlab`; QR images need `qrcode`. Arabic text in PDFs needs
 """
 
 import io
+import re
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -52,9 +53,13 @@ def text_receipt(conn, inv: dict, width: int | None = None) -> str:
     title = "TAX INVOICE" if s.get("shop_tax_id") else "BILL"
     if s["country"] == "SA":
         title = "Simplified Tax Invoice / فاتورة ضريبية مبسطة"
+    if inv.get("doc_type") == "381":
+        title = "CREDIT NOTE / إشعار دائن"
     center(title)
     out.append("-" * w)
     lr(f"No: {inv['number']}", str(inv["created_at"])[:16])
+    if inv.get("doc_type") == "381" and inv.get("void_reason"):
+        out.append(f"Reason: {inv['void_reason']}")
     if inv.get("customer_name"):
         out.append(f"Customer: {inv['customer_name']} {inv.get('customer_phone') or ''}".strip())
         if inv.get("customer_tax_id"):
@@ -79,10 +84,14 @@ def text_receipt(conn, inv: dict, width: int | None = None) -> str:
     if inv.get("discount"):
         lr("Discount", "-" + fmt(inv["discount"], cur))
     lr("TOTAL", fmt(inv["grand_total"], cur))
-    lr(f"Paid ({inv['payment_mode']})", fmt(inv["paid"], cur))
     due = inv["grand_total"] - inv["paid"]
-    if due > 0:
-        lr("Balance (udhaar)", fmt(due, cur))
+    if inv.get("doc_type") == "381":
+        # Credit note: the cash part is refunded; any udhaar part was already reversed.
+        lr("Refund to customer", fmt(inv["paid"], cur))
+    else:
+        lr(f"Paid ({inv['payment_mode']})", fmt(inv["paid"], cur))
+        if due > 0:
+            lr("Balance (udhaar)", fmt(due, cur))
     if inv.get("status") == "void":
         center("*** CANCELLED ***")
     out.append("-" * w)
@@ -101,8 +110,62 @@ def qr_png(data: str) -> bytes | None:
     return buf.getvalue()
 
 
+# Fonts that contain Arabic + Devanagari glyphs: Windows system fonts first, then Linux.
+FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\tahoma.ttf", r"C:\Windows\Fonts\segoeui.ttf",
+    r"C:\Windows\Fonts\Nirmala.ttf", r"C:\Windows\Fonts\mangal.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSerif.ttf", "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+_ARABIC = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+_registered: dict[str, object] = {}
+
+
+def _fonts():
+    """Register every available candidate font once; returns {name: TTFont}."""
+    if _registered:
+        return _registered
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    for i, path in enumerate(FONT_CANDIDATES):
+        if Path(path).exists():
+            try:
+                font = TTFont(f"DKP{i}", path)
+                pdfmetrics.registerFont(font)
+                _registered[f"DKP{i}"] = font
+            except Exception:  # noqa: BLE001 - unusable font file, try the next one
+                continue
+    return _registered
+
+
+def _font_for(text: str) -> str:
+    """First registered font that has a glyph for every character in `text`."""
+    needed = {ord(ch) for ch in text if ord(ch) > 127}
+    if not needed:
+        return "Courier"
+    for name, font in _fonts().items():
+        cmap = font.face.charToGlyph
+        if all(cp in cmap for cp in needed):
+            return name
+    return next(iter(_fonts()), "Courier")
+
+
+def visual(text: str) -> str:
+    """Arabic needs letter joining + right-to-left order before drawing in a PDF.
+    Uses arabic-reshaper and python-bidi when installed."""
+    if not _ARABIC.search(text):
+        return text
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except ImportError:
+        return text
+    return get_display(arabic_reshaper.reshape(text))
+
+
 def pdf(conn, inv: dict, path: str | Path, page: str = "a4") -> Path:
-    """Write a PDF invoice. page = 'a4' or 'thermal80'."""
+    """Write a PDF invoice. page = 'a4' or 'thermal80'. Supports Arabic and Hindi text."""
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
     from reportlab.lib.utils import ImageReader
@@ -123,15 +186,13 @@ def pdf(conn, inv: dict, path: str | Path, page: str = "a4") -> Path:
     c = canvas.Canvas(str(path), pagesize=size)
     c.setTitle(f"Invoice {inv['number']}")
     y = size[1] - 15 * mm if page == "a4" else size[1] - 10
-    c.setFont("Courier", font_size)
     for line in lines:
-        # Courier lacks Arabic glyphs; keep the Latin part only in the built-in font.
-        c.drawString(left, y, line.encode("latin-1", "replace").decode("latin-1")
-                     if not _has_unicode_font(c) else line)
+        font = _font_for(line)
+        c.setFont(font, font_size)
+        c.drawString(left, y, visual(line) if font != "Courier" else line)
         y -= line_h
         if y < 15 * mm and page == "a4":
             c.showPage()
-            c.setFont("Courier", font_size)
             y = size[1] - 15 * mm
     if qr:
         side = 35 * mm if page == "a4" else 30 * mm
@@ -139,10 +200,6 @@ def pdf(conn, inv: dict, path: str | Path, page: str = "a4") -> Path:
         c.drawImage(ImageReader(io.BytesIO(qr)), x, y - side, side, side)
     c.save()
     return path
-
-
-def _has_unicode_font(c) -> bool:
-    return False  # register a TTF (e.g. NotoSans) via reportlab.pdfbase to enable Hindi/Arabic
 
 
 def print_text(text: str) -> None:

@@ -1,8 +1,10 @@
 """Products, customers, purchases, bills, reports, AI and settings screens."""
 
+import json
 import threading
 import tkinter as tk
 from datetime import date, timedelta
+from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .. import backup, licensing, whatsapp
@@ -335,15 +337,18 @@ class InvoicesTab(BaseTab):
         e.bind("<KeyRelease>", lambda ev: self.refresh())
         ttk.Button(bar, text="View / Reprint", command=self.view).pack(side="left", padx=4)
         ttk.Button(bar, text=t("void_bill"), command=self.void).pack(side="left", padx=4)
-        self.tree = table(self, [("id", "#", 50), ("no", "No.", 120), ("date", "Date", 140),
-                                 ("cust", t("customer"), 200), ("total", t("total"), 110),
-                                 ("mode", t("payment_mode"), 80), ("status", "", 70)], 20)
+        self.tree = table(self, [("id", "#", 50), ("no", "No.", 130), ("date", "Date", 140),
+                                 ("cust", t("customer"), 190), ("total", t("total"), 110),
+                                 ("mode", t("payment_mode"), 80), ("status", "", 80),
+                                 ("zatca", "ZATCA", 80)], 20)
         self.tree.bind("<Double-1>", lambda e: self.view())
         self.refresh()
 
     def refresh(self):
+        kinds = {"381": "credit note", "383": "debit note"}
         fill(self.tree, [(r["id"], r["number"], r["created_at"][:16], r["customer"],
-                          fmt(r["grand_total"], self.cur), r["payment_mode"], r["status"])
+                          fmt(r["grand_total"], self.cur), r["payment_mode"],
+                          kinds.get(r["doc_type"], r["status"]), r["zatca_status"])
                          for r in billing.recent_invoices(self.conn, 500, self.q.get())])
 
     def view(self):
@@ -574,18 +579,25 @@ class SettingsTab(BaseTab):
         row.pack(fill="x")
         ttk.Entry(row, textvariable=self.bdir, width=34).pack(side="left")
         ttk.Button(row, text="…", width=3, command=self.pick_dir).pack(side="left")
-        ttk.Button(bk, text=t("backup_now"), command=self.backup).pack(anchor="e", pady=4)
+        brow = ttk.Frame(bk)
+        brow.pack(anchor="e", pady=4)
+        ttk.Button(brow, text="Restore from backup…", command=self.restore).pack(side="left", padx=4)
+        ttk.Button(brow, text=t("backup_now"), command=self.backup).pack(side="left")
 
         users = ttk.LabelFrame(right, text=t("users"), padding=8)
         users.pack(fill="both", expand=True, pady=4)
         self.users = tk.Listbox(users, height=6)
         self.users.pack(fill="both", expand=True)
-        ttk.Button(users, text=t("add_user"), command=self.add_user).pack(anchor="e", pady=4)
+        urow = ttk.Frame(users)
+        urow.pack(anchor="e", pady=4)
+        ttk.Button(urow, text="Enable / disable", command=self.toggle_user).pack(side="left", padx=4)
+        ttk.Button(urow, text=t("add_user"), command=self.add_user).pack(side="left")
         self._load_users()
 
     def _load_users(self):
         self.users.delete(0, "end")
-        for u in auth.list_users(self.conn):
+        self._user_rows = list(auth.list_users(self.conn))
+        for u in self._user_rows:
             self.users.insert("end", f"{u['username']} ({u['role']}){'' if u['active'] else ' - disabled'}")
 
     @safe
@@ -626,6 +638,28 @@ class SettingsTab(BaseTab):
         messagebox.showinfo(t("info"), f"Backup saved:\n{path}")
 
     @safe
+    def toggle_user(self):
+        sel = self.users.curselection()
+        if not sel:
+            return
+        u = self._user_rows[sel[0]]
+        auth.set_active(self.conn, self.app.user, u["id"], not u["active"])
+        self._load_users()
+
+    @safe
+    def restore(self):
+        auth.require(self.app.user, "settings")
+        path = filedialog.askopenfilename(initialdir=self.bdir.get() or None,
+                                          filetypes=[("DukaanPro backup", "*.db")])
+        if not path or not messagebox.askyesno(
+                t("confirm"), "Replace ALL current data with this backup?\n"
+                              "A safety backup of the current data is made first."):
+            return
+        safety = Path(self.app.db_path).parent / "before-restore"
+        backup.backup_now(self.conn, safety, keep=5)
+        self.app.restore_database(path)
+
+    @safe
     def add_user(self):
         auth.require(self.app.user, "manage_users")
 
@@ -637,3 +671,106 @@ class SettingsTab(BaseTab):
                                          ("full_name", t("name"), "", "text"),
                                          ("password", t("password"), "", "password"),
                                          ("role", t("role"), "cashier", "choice:cashier|manager|owner")], ok)
+
+
+# ------------------------------------------------------------------ ZATCA (Saudi Arabia)
+class ZatcaTab(BaseTab):
+    """Shop address for e-invoices, Phase 2 onboarding and reporting status."""
+
+    ADDRESS = [("shop_crn", "Commercial Registration (CRN)"), ("shop_street", "Street"),
+               ("shop_building_no", "Building no. (4 digits)"), ("shop_district", "District"),
+               ("shop_city", "City"), ("shop_postal_code", "Postal code (5 digits)")]
+
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        from ..services import zatca_service
+        self.zs = zatca_service
+        wrap = ttk.Frame(self, padding=10)
+        wrap.pack(fill="both", expand=True)
+
+        addr = ttk.LabelFrame(wrap, text="National address on invoices", padding=8)
+        addr.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        self.vars = {}
+        for i, (key, label) in enumerate(self.ADDRESS):
+            ttk.Label(addr, text=label).grid(row=i, column=0, sticky="w", pady=2)
+            v = tk.StringVar(value=str(self.settings.get(key, "") or ""))
+            ttk.Entry(addr, textvariable=v, width=30).grid(row=i, column=1, pady=2)
+            self.vars[key] = v
+        ttk.Button(addr, text=t("save"), command=self.save).grid(row=len(self.ADDRESS), column=1, sticky="e", pady=6)
+
+        ob = ttk.LabelFrame(wrap, text="Phase 2 onboarding", padding=8)
+        ob.grid(row=0, column=1, sticky="nsew", padx=6, pady=6)
+        self.status = ttk.Label(ob, text="", wraplength=360)
+        self.status.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(ob, text="Environment").grid(row=1, column=0, sticky="w")
+        self.env = tk.StringVar(value=self.settings.get("zatca_env", "simulation") or "simulation")
+        ttk.Combobox(ob, textvariable=self.env, values=["sandbox", "simulation", "production"],
+                     state="readonly", width=12).grid(row=1, column=1, sticky="w")
+        ttk.Label(ob, text="OTP from Fatoora portal").grid(row=2, column=0, sticky="w")
+        self.otp = tk.StringVar()
+        ttk.Entry(ob, textvariable=self.otp, width=14).grid(row=2, column=1, sticky="w")
+        ttk.Button(ob, text="Onboard this device", command=self.onboard).grid(row=3, column=1, sticky="e", pady=6)
+        ttk.Button(ob, text="Report pending invoices now", command=self.report).grid(row=4, column=1, sticky="e")
+
+        self.tree = table(self, [("id", "#", 50), ("no", "No.", 140), ("date", "Date", 140),
+                                 ("resp", "ZATCA rejected - reason", 520)], 8)
+        self.refresh()
+
+    def refresh(self):
+        pending = self.zs.pending_count(self.conn)
+        self.status.configure(text=f"{self.zs.status_text(self.settings)}\nWaiting to be reported: {pending}")
+        rows = []
+        for r in self.zs.rejected(self.conn):
+            try:
+                from ..compliance.fatoora import summarize
+                reason = summarize(json.loads(r["zatca_response"]))
+            except (ValueError, TypeError):
+                reason = r["zatca_response"]
+            rows.append((r["id"], r["number"], r["created_at"][:16], reason.replace("\n", " | ")[:300]))
+        fill(self.tree, rows)
+
+    @safe
+    def save(self):
+        auth.require(self.app.user, "settings")
+        for key, var in self.vars.items():
+            self.settings.set(key, var.get().strip())
+        problems = self.zs.seller(self.settings).problems()
+        messagebox.showinfo(t("info"), "Saved." + ("\n\nStill needed:\n- " + "\n- ".join(problems)
+                                                     if problems else ""))
+
+    def _run_in_thread(self, title, work):
+        win = tk.Toplevel(self)
+        win.title(title)
+        box = tk.Text(win, width=90, height=24, font=("Consolas", 9))
+        box.pack(fill="both", expand=True, padx=8, pady=8)
+
+        def log(msg):
+            self.after(0, lambda: (box.insert("end", str(msg) + "\n"), box.see("end")))
+
+        def runner():
+            from .. import db
+            conn = db.connect(self.app.db_path)
+            try:
+                work(conn, log)
+            except Exception as e:  # noqa: BLE001
+                log(f"\nERROR: {e}")
+            finally:
+                conn.close()
+                self.after(0, self.refresh)
+        threading.Thread(target=runner, daemon=True).start()
+
+    @safe
+    def onboard(self):
+        auth.require(self.app.user, "settings")
+        otp, env = self.otp.get().strip(), self.env.get()
+        if not otp:
+            raise ServiceError("Enter the OTP from the Fatoora portal (sandbox accepts 123345).")
+        if env == "production" and not messagebox.askyesno(
+                t("confirm"), "Onboard for PRODUCTION? Real invoices will be reported to ZATCA."):
+            return
+        self._run_in_thread("ZATCA onboarding", lambda conn, log: self.zs.onboard(
+            Settings(conn), otp, env, log=log))
+
+    def report(self):
+        self._run_in_thread("ZATCA reporting", lambda conn, log: log(
+            self.zs.report_pending(conn, Settings(conn))))

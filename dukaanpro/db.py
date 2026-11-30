@@ -4,7 +4,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -111,11 +111,17 @@ CREATE TABLE IF NOT EXISTS invoices (
     grand_total    INTEGER NOT NULL,
     paid           INTEGER NOT NULL DEFAULT 0,
     payment_mode   TEXT NOT NULL DEFAULT 'cash',     -- cash, card, upi, credit, mixed
-    status         TEXT NOT NULL DEFAULT 'final' CHECK (status IN ('final', 'void')),
+    -- final = sale, void = cancelled sale, issued = credit/debit note
+    status         TEXT NOT NULL DEFAULT 'final' CHECK (status IN ('final', 'void', 'issued')),
     void_reason    TEXT NOT NULL DEFAULT '',
+    doc_type       TEXT NOT NULL DEFAULT '388',      -- 388 invoice, 381 credit note, 383 debit note
+    ref_invoice_id INTEGER REFERENCES invoices(id),
     invoice_hash   TEXT NOT NULL DEFAULT '',         -- ZATCA hash chain
     prev_hash      TEXT NOT NULL DEFAULT '',
     qr_payload     TEXT NOT NULL DEFAULT '',
+    signed_xml     TEXT NOT NULL DEFAULT '',         -- ZATCA Phase 2
+    zatca_status   TEXT NOT NULL DEFAULT '',         -- '', pending, reported, warning, rejected, error
+    zatca_response TEXT NOT NULL DEFAULT '',
     user_id        INTEGER REFERENCES users(id),
     created_at     TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
@@ -178,4 +184,29 @@ def migrate(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
-    # Future migrations: `if current < 2: ...`
+        return
+    if current < 2:
+        _migrate_v2(conn)
+
+
+def _migrate_v2(conn: sqlite3.Connection) -> None:
+    """v1 -> v2: credit/debit notes and ZATCA Phase 2 columns (rebuilds `invoices`)."""
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        # SQLite's recommended way to change a CHECK constraint: new table, copy, swap.
+        old_cols = [r[1] for r in conn.execute("PRAGMA table_info(invoices)")]
+        start = SCHEMA.index("CREATE TABLE IF NOT EXISTS invoices (")
+        end = SCHEMA.index(");", start) + 2
+        create = SCHEMA[start:end].replace("CREATE TABLE IF NOT EXISTS invoices (",
+                                           "CREATE TABLE invoices_new (", 1)
+        conn.execute("BEGIN")
+        conn.execute(create)
+        cols = ", ".join(old_cols)
+        conn.execute(f"INSERT INTO invoices_new({cols}) SELECT {cols} FROM invoices")
+        conn.execute("DROP TABLE invoices")
+        conn.execute("ALTER TABLE invoices_new RENAME TO invoices")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices(created_at)")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")

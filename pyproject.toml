@@ -5,7 +5,7 @@ description = "AI-powered billing, inventory and udhaar management for small sho
 requires-python = ">=3.10"
 readme = "README.md"
 license = { text = "Proprietary" }
-dependencies = ["cryptography>=42", "reportlab>=4.0", "openpyxl>=3.1", "qrcode[pil]>=7.4"]
+dependencies = ["cryptography>=42", "reportlab>=4.0", "openpyxl>=3.1", "qrcode[pil]>=7.4", "lxml>=5.0"]
 
 [project.optional-dependencies]
 voice = ["SpeechRecognition>=3.10", "PyAudio>=0.2.14"]

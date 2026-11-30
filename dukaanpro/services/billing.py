@@ -4,7 +4,6 @@ import uuid as uuidlib
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from ..compliance import zatca
 from ..money import round_div, split_tax
 from ..settings import Settings
 from . import ServiceError
@@ -12,6 +11,7 @@ from .audit import log
 from .auth import User, require
 from .customers import _add_credit_sale
 from .products import _move, get as get_product
+from . import zatca_service
 
 PAYMENT_MODES = ("cash", "card", "upi", "credit", "mixed")
 
@@ -153,28 +153,9 @@ def checkout(conn, cart: Cart, *, paid: int, payment_mode: str = "cash",
                    "customer_id": cart.customer_id, "paid": applied, "due": due,
                    "change": change, "payment_mode": mode, **calc}
         if settings.get("country") == "SA":
-            _apply_zatca(conn, settings, invoice)
+            zatca_service.finalize(conn, settings, invoice)
         log(conn, actor.id if actor else None, "invoice", f"{number} total={grand}")
     return invoice
-
-
-def _apply_zatca(conn, settings: Settings, invoice: dict) -> None:
-    prev = conn.execute(
-        "SELECT invoice_hash FROM invoices WHERE id < ? AND invoice_hash != '' "
-        "ORDER BY id DESC LIMIT 1", (invoice["id"],)
-    ).fetchone()
-    pih = prev["invoice_hash"] if prev else zatca.FIRST_PIH
-    seller = {"name": settings.get("shop_name"), "vat": settings.get("shop_tax_id"),
-              "address": settings.get("shop_address"), "city": settings.get("shop_city", ""),
-              "postal_code": settings.get("shop_postal_code", ""), "crn": settings.get("shop_crn", "")}
-    xml = zatca.build_ubl_xml(invoice=invoice, items=invoice["items"], seller=seller,
-                              icv=invoice["id"], pih=pih)
-    h = zatca.invoice_hash(xml)
-    qr = zatca.qr_payload(seller["name"], seller["vat"], invoice["created_at"],
-                          invoice["grand_total"], invoice["tax_total"])
-    conn.execute("UPDATE invoices SET invoice_hash = ?, prev_hash = ?, qr_payload = ? WHERE id = ?",
-                 (h, pih, qr, invoice["id"]))
-    invoice.update(invoice_hash=h, prev_hash=pih, qr_payload=qr, xml=xml)
 
 
 def void_invoice(conn, invoice_id: int, reason: str, *, actor: User | None = None) -> None:
@@ -188,6 +169,8 @@ def void_invoice(conn, invoice_id: int, reason: str, *, actor: User | None = Non
             raise ServiceError("Bill not found.")
         if inv["status"] == "void":
             raise ServiceError("This bill is already cancelled.")
+        if inv["status"] == "issued":
+            raise ServiceError("Credit/debit notes can't be cancelled.")
         for it in conn.execute("SELECT * FROM invoice_items WHERE invoice_id = ?", (invoice_id,)):
             if it["product_id"]:
                 _move(conn, it["product_id"], it["qty"], "void", invoice_id, actor)
@@ -203,6 +186,11 @@ def void_invoice(conn, invoice_id: int, reason: str, *, actor: User | None = Non
                  actor.id if actor else None),
             )
         conn.execute("UPDATE invoices SET status='void', void_reason=? WHERE id=?", (reason, invoice_id))
+        settings = Settings(conn)
+        if settings.get("country") == "SA" and inv["invoice_hash"]:
+            # In KSA an issued invoice is cancelled with a credit note, not deleted.
+            zatca_service.create_credit_note(conn, settings, invoice_id, reason,
+                                             actor.id if actor else None)
         log(conn, actor.id if actor else None, "invoice_void", f"{inv['number']}: {reason}")
 
 
@@ -224,7 +212,8 @@ def load_invoice(conn, invoice_id: int) -> dict:
 def recent_invoices(conn, limit: int = 100, text: str = ""):
     like = f"%{text}%"
     return conn.execute(
-        "SELECT i.id, i.number, i.created_at, i.grand_total, i.payment_mode, i.status, "
+        "SELECT i.id, i.number, i.created_at, i.grand_total, i.payment_mode, i.status, i.doc_type, "
+        "i.zatca_status, "
         "COALESCE(c.name, '') AS customer FROM invoices i LEFT JOIN customers c "
         "ON c.id = i.customer_id WHERE i.number LIKE ? OR COALESCE(c.name,'') LIKE ? "
         "ORDER BY i.id DESC LIMIT ?",

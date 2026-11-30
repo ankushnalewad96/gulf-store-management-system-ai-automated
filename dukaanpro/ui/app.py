@@ -1,5 +1,6 @@
 """Main window, first-run setup and login."""
 
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -10,7 +11,7 @@ from ..settings import COUNTRY_PRESETS, Settings
 from .billing_tab import BillingTab
 from .common import FONT, PAD
 from .tabs import (AITab, CustomersTab, InvoicesTab, ProductsTab, PurchasesTab, ReportsTab,
-                   SettingsTab)
+                   SettingsTab, ZatcaTab)
 
 
 class App(tk.Tk):
@@ -129,6 +130,10 @@ class App(tk.Tk):
                 tab = cls(nb, self)
                 nb.add(tab, text=t(key))
                 self.tabs.append(tab)
+        if self.settings.get("country") == "SA" and self.user.can("settings"):
+            zt = ZatcaTab(nb, self)
+            nb.add(zt, text="ZATCA")
+            self.tabs.append(zt)
         inv = InvoicesTab(nb, self, billing_tab)
         nb.insert(1, inv, text=t("tab_invoices"))
         self.tabs.append(inv)
@@ -136,6 +141,9 @@ class App(tk.Tk):
         if not self.license.valid:
             messagebox.showwarning(t("license"), t("trial_expired"))
         self.after(3000, self.auto_backup)
+        if not getattr(self, "_reporting", False):
+            self._reporting = True
+            self.after(10_000, self.auto_report)
 
     def _refresh_current(self, nb):
         widget = self.nametowidget(nb.select())
@@ -154,6 +162,33 @@ class App(tk.Tk):
             except OSError:
                 pass  # e.g. USB drive not plugged in; try again next start
         self.after(6 * 3600 * 1000, self.auto_backup)
+
+    def auto_report(self):
+        """Saudi Phase 2: report signed invoices in the background every 5 minutes."""
+        from ..services import zatca_service
+
+        if zatca_service.phase2_active(self.settings) and zatca_service.pending_count(self.conn):
+            def work():
+                conn = db.connect(self.db_path)
+                try:
+                    zatca_service.report_pending(conn, Settings(conn))
+                except Exception:  # noqa: BLE001 - retried on the next run
+                    pass
+                finally:
+                    conn.close()
+            threading.Thread(target=work, daemon=True).start()
+        self.after(5 * 60 * 1000, self.auto_report)
+
+    def restore_database(self, backup_file):
+        """Swap in a backup, then go back to the login screen."""
+        self.conn.close()
+        try:
+            backup.restore(backup_file, self.db_path)
+        finally:
+            self.conn = db.connect(self.db_path)
+            self.settings = Settings(self.conn)
+        messagebox.showinfo(t("info"), "Backup restored. Please log in again.")
+        self.show_login()
 
     def on_close(self):
         self.auto_backup_on_exit()

@@ -1,0 +1,35 @@
+name: Release
+
+# Push a tag like v1.0.0 to build the installer and publish it as a GitHub release
+# (the sales page's "Download" button points to the latest release).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest pyinstaller
+      - run: python -m pytest -q
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name DukaanPro
+          --icon installer\dukaanpro.ico
+          --add-data "dukaanpro\locales;dukaanpro\locales"
+          run_dukaanpro.py
+      - name: Build installer
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\DukaanPro.iss
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: installer/Output/DukaanProSetup.exe
+          generate_release_notes: true

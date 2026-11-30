@@ -89,3 +89,29 @@ def test_trial(conn):
     assert licensing.check(s, today=date(2026, 1, 1)).mode == "trial"
     assert licensing.check(s, today=date(2026, 1, 8)).days_left == 0
     assert licensing.check(s, today=date(2026, 1, 9)).mode == "expired"
+
+
+def test_restore_backup(tmp_path, owner):
+    from dukaanpro import db
+    from dukaanpro.services import products as P
+    live = tmp_path / "live.db"
+    c = db.connect(live)
+    P.add_product(c, "Kept", 100)
+    snap = backup.backup_now(c, tmp_path / "bk")
+    P.add_product(c, "Added later", 100)
+    c.close()
+    backup.restore(snap, live)
+    c = db.connect(live)
+    assert [p["name"] for p in P.all_active(c)] == ["Kept"]
+
+
+def test_pdf_with_arabic(conn, owner, tmp_path):
+    s = Settings(conn)
+    s.apply_country("SA")
+    s.set("shop_name_local", "بقالة النور")
+    pid = products.add_product(conn, "حليب Milk", 650, tax_rate_bp=1500, actor=owner)
+    cart = billing.Cart()
+    cart.add(products.get(conn, pid))
+    inv = billing.checkout(conn, cart, paid=650, actor=owner)
+    out = invoice_render.pdf(conn, billing.load_invoice(conn, inv["id"]), tmp_path / "a.pdf", "thermal80")
+    assert out.read_bytes().startswith(b"%PDF")

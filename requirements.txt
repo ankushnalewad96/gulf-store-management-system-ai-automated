@@ -3,6 +3,9 @@ cryptography>=42      # license keys
 reportlab>=4.0        # PDF invoices
 openpyxl>=3.1         # Excel import/export
 qrcode[pil]>=7.4      # ZATCA / UPI QR codes on receipts
+lxml>=5.0             # ZATCA XML canonicalisation (Phase 2)
+arabic-reshaper>=3.0  # Arabic letters in PDF invoices
+python-bidi>=0.4      # right-to-left order in PDF invoices
 
 # Optional (features switch off gracefully if missing)
 pywin32>=306; sys_platform == "win32"   # direct thermal printing
