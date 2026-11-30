@@ -1,0 +1,17 @@
+# NEVER commit your license signing key
+license_private.key
+*.key
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+installer/Output/
+*.spec.bak
+*.db
+*.db-wal
+*.db-shm
+.env

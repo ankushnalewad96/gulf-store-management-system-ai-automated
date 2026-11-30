@@ -1,0 +1,11 @@
+# Required
+cryptography>=42      # license keys
+reportlab>=4.0        # PDF invoices
+openpyxl>=3.1         # Excel import/export
+qrcode[pil]>=7.4      # ZATCA / UPI QR codes on receipts
+
+# Optional (features switch off gracefully if missing)
+pywin32>=306; sys_platform == "win32"   # direct thermal printing
+SpeechRecognition>=3.10                 # voice billing
+PyAudio>=0.2.14                         # microphone for voice billing
+pytesseract>=0.3.10                     # offline bill scanning (needs Tesseract installed)

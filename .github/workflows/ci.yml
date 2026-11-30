@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install cryptography reportlab openpyxl "qrcode[pil]" pytest
+      - run: python -m pytest -q
+
+  windows-installer:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography reportlab openpyxl "qrcode[pil]" pywin32 pytest pyinstaller
+      - run: python -m pytest -q
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name DukaanPro
+          --icon installer\dukaanpro.ico
+          --add-data "dukaanpro\locales;dukaanpro\locales"
+          run_dukaanpro.py
+      - name: Build installer
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\DukaanPro.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DukaanProSetup
+          path: installer/Output/DukaanProSetup.exe
